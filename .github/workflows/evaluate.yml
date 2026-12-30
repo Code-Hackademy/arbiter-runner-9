@@ -1,0 +1,76 @@
+name: Arbiter Evaluation
+run-name: Assignment evaluation
+on:
+  repository_dispatch:
+    types: [arbiter.evaluate.v1]
+permissions: {}
+jobs:
+  evaluate:
+    name: Execute Student Evaluation
+    if: github.repository_owner == 'codehackademy' && github.ref == 'refs/heads/main' && github.actor_id == vars.DISPATCH_ACTOR_ID && vars.ARBITER_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+    env:
+      ARBITER_ACTIONS: "1"
+      REPORT_PUBLIC_KEY_B64: ${{ vars.REPORT_PUBLIC_KEY_B64 }}
+      ENGINE_SHA: ${{ vars.ARBITER_ENGINE_SHA }}
+    steps:
+      - name: Checkout Arbiter Repository
+        shell: bash
+        env:
+          READ_TOKEN: ${{ secrets.ARBITER_PAT }}
+        run: |
+          set -euo pipefail
+          exec >/dev/null 2>&1
+          [[ "$ENGINE_SHA" =~ ^[0-9a-f]{40}$ && -n "$READ_TOKEN" ]]
+          git init -q arbiter
+          cd arbiter
+          auth="$(printf 'x-access-token:%s' "$READ_TOKEN" | base64 -w0)"
+          unset READ_TOKEN
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git fetch --no-tags --depth=1 https://github.com/codehackademy/arbiter.git "$ENGINE_SHA"
+          unset auth
+          git sparse-checkout set --no-cone /dist/ /package.json /package-lock.json
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$ENGINE_SHA"
+      - name: Prepare runtime
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: Install locked dependencies
+        working-directory: arbiter
+        run: npm ci --ignore-scripts --no-audit --no-fund --omit=dev >/dev/null 2>&1
+      - name: Register Evaluation
+        id: register
+        working-directory: arbiter
+        env:
+          RUNNER_API: ${{ secrets.ARBITER_RUNNER_API }}
+        run: node dist/index.js --register >/dev/null 2>&1
+      - name: Checkout Project Configs, Tests and Authorized Solution
+        working-directory: arbiter
+        env:
+          RUNNER_API: ${{ secrets.ARBITER_RUNNER_API }}
+          PROJECT_PAT: ${{ secrets.PROJECT_PAT }}
+        run: node dist/index.js --checkout >/dev/null 2>&1
+      - name: Run Arbiter Evaluator
+        working-directory: arbiter
+        env:
+          RUNNER_API: ${{ secrets.ARBITER_RUNNER_API }}
+        run: npm run start >/dev/null 2>&1
+      - name: Upload Evaluation Report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: evaluation-${{ github.run_attempt }}
+          path: arbiter/arbiter-result-${{ steps.register.outputs.id }}.enc
+          retention-days: 7
+          if-no-files-found: warn
+          compression-level: 0
+      - name: Clean temporary files
+        if: always()
+        run: |
+          rm -rf -- "$GITHUB_WORKSPACE/arbiter" "$GITHUB_WORKSPACE/projects" "$GITHUB_WORKSPACE/student"
+          rm -f -- "$RUNNER_TEMP/arbiter-session.json" "$RUNNER_TEMP/evaluation.enc"
